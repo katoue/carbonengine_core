@@ -1,7 +1,6 @@
 // Copyright © 2026 CCP ehf.
 
 #include "gtest/gtest.h"
-#include "CcpAssert.h"
 #include "CcpPairingHeap.h"
 
 TEST(PairingHeap, RemoveNonRootNode)
