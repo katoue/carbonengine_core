@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cctype>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <queue>
 
@@ -15,11 +16,14 @@
 static CcpLogChannel_t s_ch = CCP_LOG_DEFINE_CHANNEL( "Telemetry" );
 
 #if CCP_TELEMETRY_ENABLED
-
+#if _MSC_VER
 #pragma warning(push)
 #pragma warning(disable : 4996)
+#endif
 #include <tracy/Tracy.hpp>
+#if _MSC_VER
 #pragma warning(pop)
+#endif
 #include <tracy/TracyC.h>
 
 /*!
@@ -93,22 +97,24 @@ FiberNameStore s_fiberNameStore; // Persisted fiber name string store, including
 
 thread_local FiberNameStore::const_iterator t_activeFiber{ s_fiberNameStore.end() }; // default to having no fiber
 
-template<>
-struct std::less<FiberNameStore::const_iterator>
+// Fibers are identified by their iterator into `s_fiberNameStore`, so containers keyed on those iterators only
+// need *an* ordering, not a meaningful one. The interned strings are stable for as long as they are in the store,
+// which makes their address a valid strict weak ordering.
+struct FiberNameOrder
 {
-	bool operator()(const FiberNameStore::const_iterator& lhs, const FiberNameStore::const_iterator& rhs) const
+	bool operator()( const FiberNameStore::const_iterator& lhs, const FiberNameStore::const_iterator& rhs ) const
 	{
-		return lhs->c_str() < rhs->c_str();
+		return std::less<const char*>{}( lhs->c_str(), rhs->c_str() );
 	}
 };
 
-typedef std::map<FiberNameStore::const_iterator, std::stack<TelemetryZone>> TaskletZoneStore;
+typedef std::map<FiberNameStore::const_iterator, std::stack<TelemetryZone>, FiberNameOrder> TaskletZoneStore;
 thread_local TaskletZoneStore t_taskletZoneStore; // Per-thread record of zones instrumented from python
 thread_local TaskletZoneStore::iterator t_activeTaskletZoneStore{ t_taskletZoneStore.end() };
 thread_local std::set<void*> t_manuallyTrackedZones; // Keep track of zones created through `CcpTelemetryEnterZone` to ensure that we only pop off the zone store's stack when leaving a manually created zone
 
 constexpr std::chrono::milliseconds s_cleanupDelay{5000};
-std::map<FiberNameStore::const_iterator, std::chrono::steady_clock::time_point> s_fiberEraseMap; // Map of fibers scheduled for erasure
+std::map<FiberNameStore::const_iterator, std::chrono::steady_clock::time_point, FiberNameOrder> s_fiberEraseMap; // Map of fibers scheduled for erasure
 
 typedef TrackableStdMap<CcpMutex*, std::pair<const char*,const char*>> MutexNameMap_t;
 typedef TrackableStdMap<CcpThreadId_t , const char*> ThreadNameMap_t;
@@ -149,7 +155,7 @@ namespace
 	std::array<std::optional<CcpTelemetryCategory>, CCP_TELEMETRY_CATEGORIES_MAX> s_registeredProfilerCategories{
 		CcpTelemetryCategory{ "general", CcpColor::SteelBlue, TMCM_GENERAL }, // legacy definition from TMCM_GENERAL, used to be a bitmask, but can now be treated as index into this array
 		CcpTelemetryCategory{ "cpp", CcpColor::Yellow, TMCM_CPP }, // legacy value from TMCM_CPP, used to be a bitmask, but can now be treated as index into this array
-		CcpTelemetryCategory{ "core", CcpColor::LightGreen, 1<<2 }
+		CcpTelemetryCategory{ "core", CcpColor::LimeGreen, 1<<2 }
 	};
 
 	uint64_t s_profilerCategoryCaptureMask{0};
@@ -739,7 +745,7 @@ std::chrono::milliseconds CcpTelemetryRemainingCaptureDuration()
 void CcpTelemetryTrackAllocation( void* p, size_t size )
 {
 	if ( CcpTelemetryMemoryTrackingIsEnabled() && CcpTelemetryIsConnected() ) {
-		TracySecureAlloc( p, size );
+		TracyAlloc( p, size );
 	}
 }
 
@@ -758,7 +764,7 @@ void CcpTelemetryTrackDeallocation( void* p )
 {
 	if ( p && CcpTelemetryMemoryTrackingIsEnabled() && CcpTelemetryIsConnected() )
 	{
-		TracySecureFree( p );
+		TracyFree( p );
 	}
 }
 
@@ -1108,7 +1114,20 @@ void TelemetryZone::text( const char* text ) const
 }
 
 /*!
+	\brief Get the `CcpTelemetryCategory` used for legacy "cpp" zones.
+*/
+const CcpTelemetryCategory& GetCppTelemetryZoneCategory()
+{
+	// Registering is idempotent, so the first caller registers the category and every caller after
+	// that gets the one already in the registry.
+	static const CcpTelemetryCategory& s_CppCategory = CcpTelemetryCategoryRegister( "cpp", CcpColor::Yellow ).first;
+	return s_CppCategory;
+}
+
+/*!
 	\brief Manually enters a zone identified by an opaque key.
+
+	Assigns all zones to legacy category "cpp".
 
 	\deprecated Use a `TelemetryZone` instead, which ends its zone automatically via RAII instead of requiring a
 	            matching `CcpTelemetryLeaveZone()` call.
@@ -1127,7 +1146,7 @@ void CcpTelemetryEnterZone( void* key, const char* name, const char* filename, u
 	if( s_profilerState.load( std::memory_order_acquire ) == ProfilerState::Started )
 	{
 		t_manuallyTrackedZones.emplace( key );
-		t_activeTaskletZoneStore->second.emplace( TMCM_CPP, name, filename, lineno );
+		t_activeTaskletZoneStore->second.emplace( GetCppTelemetryZoneCategory(), name, filename, lineno );
 	}
 }
 

@@ -6,71 +6,243 @@
 #include "include/CcpSecureCrt.h"
 
 #include <stdlib.h>
+#include <filesystem>
+#include <type_traits>
 
-#ifdef _WIN32
+#if _WIN32
+#else
+#include <errno.h>
+#if __APPLE__
+#include <mach-o/dyld.h>
+#endif
+#endif
 
-int ConvertShareMode( CcpShareMode shareMode )
+#if _POSIX_VERSION
+	#include <sys/file.h>
+	#include <sys/types.h>
+	#include <sys/stat.h>
+#endif
+
+int ConvertOpenMode(const CcpOpenMode mode)
 {
-	int shflag = 0;
+	int flags = 0;
 
-	switch( shareMode )
-	{
-	case CCP_SM_NOSHARING:
-		shflag = _SH_DENYRW;
-		break;
-
-	case CCP_SM_READSHARING:
-		shflag = _SH_DENYWR;
-		break;
-
-	case CCP_SM_RWSHARING:
-		shflag = _SH_DENYNO;
-		break;
-	}
-
-	return shflag;
-}
-
-
-int ConvertOpenMode( CcpOpenMode mode )
-{
-	int oflag = 0;
-
+#if _POSIX_VERSION
 	switch( mode )
 	{
 	case CCP_OM_READONLY:
-		oflag = _O_RDONLY;
+		flags = O_RDONLY;
 		break;
 
 	case CCP_OM_READWRITE:
-		oflag = _O_CREAT | _O_RDWR;
+		flags = O_CREAT | O_RDWR;
 		break;
 	}
+#elif _WIN32
+	switch(mode)
+	{
+	case CCP_OM_READONLY:
+		flags = _O_RDONLY;
+		break;
 
-	return oflag;
+	case CCP_OM_READWRITE:
+		flags = _O_CREAT | _O_RDWR;
+		break;
+	}
+#else
+	#error "ConvertOpenMode is not implemented"
+#endif
+
+	return flags;
 }
 
-int CcpOpenFile( const wchar_t* filename, CcpOpenMode mode, CcpShareMode shareMode )
+#if !__linux__
+int ConvertShareMode(const CcpShareMode shareMode)
 {
-	int oflag = ConvertOpenMode( mode );
-	int shflag = ConvertShareMode( shareMode );
+	int flags = 0;
 
+#if __APPLE__
+	switch( shareMode )
+	{
+	case CCP_SM_NOSHARING:
+		flags = O_EXLOCK;
+		break;
+
+	case CCP_SM_READSHARING:
+		flags = O_SHLOCK;
+		break;
+
+	case CCP_SM_RWSHARING:
+		flags = 0;
+		break;
+	}
+#elif _WIN32
+	switch( shareMode )
+	{
+	case CCP_SM_NOSHARING:
+		flags = _SH_DENYRW;
+		break;
+
+	case CCP_SM_READSHARING:
+		flags = _SH_DENYWR;
+		break;
+
+	case CCP_SM_RWSHARING:
+		flags = _SH_DENYNO;
+		break;
+	}
+#else
+	#error "ConvertShareMode is not implemented"
+#endif
+
+	return flags;
+}
+#else
+inline int AcquireLock(const int fd, const CcpShareMode mode)
+{
+	if (mode == CCP_SM_RWSHARING)
+	{
+		return fd;
+	}
+
+	const auto flag = mode == CCP_SM_NOSHARING ? LOCK_EX | LOCK_NB : LOCK_SH;
+	if (flock(fd, flag) != 0)
+	{
+		close(fd);
+		return -1;
+	}
+
+	return fd;
+}
+#endif
+
+
+int CcpOpenFile(const wchar_t* filename, CcpOpenMode mode, CcpShareMode shareMode)
+{
 	int fd;
-	_wsopen_s( &fd, filename, oflag | _O_BINARY, shflag, _S_IREAD | _S_IWRITE );
+
+	auto openFlags = ConvertOpenMode(mode);
+#if !__linux__
+	const auto shareFlags = ConvertShareMode(shareMode);
+#endif
+
+#if _POSIX_VERSION
+	constexpr auto permissionFlags = S_IRUSR | S_IWUSR;
+	openFlags |= O_NONBLOCK;
+#if __APPLE__
+	fd = open( CW2A( filename ), openFlags | shareFlags, permissionFlags);
+#else
+	fd = open( CW2A( filename ), openFlags, permissionFlags);
+#endif
+	if (fd == -1)
+	{
+		return -1;
+	}
+#if __linux__
+	if (AcquireLock(fd, shareMode) == -1)
+	{
+		return -1;
+	};
+#endif
+
+#elif _WIN32
+	constexpr auto permissionFlags = _S_IREAD | _S_IWRITE;
+	openFlags |= _O_BINARY;
+	_wsopen_s(&fd, filename, openFlags, shareFlags, permissionFlags);
+#else
+	#error "CcpOpenFile is not implemented"
+#endif
 
 	return fd;
 }
 
-int CcpCreateFile( const wchar_t* filename, CcpShareMode shareMode )
+int CcpCreateFile(const wchar_t* filename, CcpShareMode shareMode)
 {
 	int fd;
 
-	int shflag = ConvertShareMode( shareMode );
-	_wsopen_s( &fd, filename, _O_CREAT | _O_TRUNC | O_RDWR | _O_BINARY, shflag, _S_IREAD | _S_IWRITE );
+#if !__linux__
+	const int shareFlags = ConvertShareMode(shareMode);
+#endif
+
+#if _POSIX_VERSION
+	constexpr auto permissionFlags = S_IRUSR | S_IWUSR;
+#if __APPLE__
+	constexpr auto openFlags = O_CREAT | O_TRUNC | O_RDWR | O_NONBLOCK;
+	fd = open(CW2A( filename ), openFlags | shareFlags, permissionFlags);
+#else
+	constexpr auto openFlags = O_CREAT | O_RDWR | O_NONBLOCK;
+	fd = open(CW2A( filename ), openFlags, permissionFlags);
+#endif
+	if (fd == -1)
+	{
+		return -1;
+	}
+#if __linux__
+	if (AcquireLock(fd, shareMode) == -1)
+	{
+		return -1;
+	}
+
+	// Postpone file truncation after lock is acquired to match behavior on other platforms
+	if (ftruncate(fd, 0) == -1)
+	{
+		close(fd);
+		return -1;
+	}
+#endif
+
+#elif _WIN32
+	constexpr auto openFlags = _O_CREAT | _O_TRUNC | O_RDWR | _O_BINARY;
+	constexpr auto permissionFlags = _S_IREAD | _S_IWRITE;
+
+	_wsopen_s(&fd, filename, openFlags, shareFlags, permissionFlags);
+#else
+	#error "CcpCreateFile is not implemented"
+#endif
 
 	return fd;
 }
 
+std::wstring CcpExecutablePath()
+{
+	std::wstring result;
+	result.reserve(CCP_MAX_PATH);
+
+#if __APPLE__
+	std::vector<char> tmp(CCP_MAX_PATH);
+	uint32_t size = uint32_t(tmp.size());
+	if(_NSGetExecutablePath( &tmp[0], &size ) < 0)
+	{
+		tmp.resize(size);
+		_NSGetExecutablePath(&tmp[0], &size);
+	}
+
+	char actualpath [PATH_MAX];
+	char* path = realpath(&tmp[0], actualpath);
+	result = CA2W( actualpath );
+#elif __linux__
+	char buffer[PATH_MAX];
+	if(const auto length = readlink("/proc/self/exe", buffer, sizeof( buffer ) - 1 ); length > 0)
+	{
+		buffer[length] = '\0';
+		result = CA2W(buffer);
+	}
+#elif _WIN32
+	std::vector<wchar_t> tmp(CCP_MAX_PATH);
+	while(GetModuleFileNameW(nullptr, &tmp[0], static_cast<DWORD>(tmp.size())) == tmp.size())
+	{
+		tmp.resize(tmp.size()*2);
+	}
+
+	result = tmp.data();
+#else
+	#error "CcpExecutablePath is not implemented"
+#endif
+
+	return result;
+}
+
+#ifdef _WIN32
 void CcpCloseFile( int fd )
 {
 	_close( fd );
@@ -96,69 +268,10 @@ off_t CcpTell( int fd )
 	return _tell( fd );
 }
 
-#else
-
-int ConvertShareMode( CcpShareMode shareMode )
-{
-	int shflag = 0;
-#ifndef __ANDROID__
-	switch( shareMode )
-	{
-	case CCP_SM_NOSHARING:
-		shflag = O_EXLOCK;
-		break;
-
-	case CCP_SM_READSHARING:
-		shflag = O_SHLOCK;
-		break;
-
-	case CCP_SM_RWSHARING:
-		shflag = 0;
-		break;
-	}
-#endif
-	return shflag;
-}
-
-int ConvertOpenMode( CcpOpenMode mode )
-{
-	int oflag = 0;
-
-	switch( mode )
-	{
-	case CCP_OM_READONLY:
-		oflag = O_RDONLY;
-		break;
-
-	case CCP_OM_READWRITE:
-		oflag = O_CREAT | O_RDWR;
-		break;
-	}
-
-	return oflag;
-}
-
-
-int CcpOpenFile( const wchar_t* filename, CcpOpenMode mode, CcpShareMode shareMode )
-{
-	int oflag = ConvertOpenMode( mode );
-	int shflag = ConvertShareMode( shareMode );
-	int fd = open( CW2A( filename ), oflag | shflag, S_IRUSR | S_IWUSR );
-
-	return fd;
-}
-
+#elif _POSIX_VERSION
 int CcpCreateFile( const wchar_t* filename )
 {
 	int fd = open( CW2A( filename ), O_CREAT | O_TRUNC | O_RDWR, S_IRUSR | S_IWUSR );
-
-	return fd;
-}
-
-int CcpCreateFile( const wchar_t* filename, CcpShareMode shareMode )
-{
-	int shflag = ConvertShareMode( shareMode );
-	int fd = open( CW2A( filename ), O_CREAT | O_TRUNC | O_RDWR | shflag, S_IRUSR | S_IWUSR );
 
 	return fd;
 }
@@ -210,17 +323,82 @@ bool CcpRenameFile( const std::wstring& src, const std::wstring& dst )
 	return true;
 }
 
-#if defined(_WIN32)
-#else
-#include <sys/types.h>
-#include <sys/stat.h>
-#include <dirent.h>
-#include <unistd.h>
-#include <errno.h>
-#ifdef __APPLE__
-#include <mach-o/dyld.h>
-#endif
-#endif
+namespace
+{
+// A path is stored as UTF-16 on Windows and as narrow bytes on POSIX.
+// Pass wide strings straight through when the path stores wchar_t; otherwise
+// convert to UTF-8 ourselves rather than use std::filesystem's own wchar_t
+// conversion, which depends on the locale in libstdc++.
+constexpr bool PathIsWide = std::is_same_v<std::filesystem::path::value_type, wchar_t>;
+
+std::filesystem::path ToPath( const std::wstring& s )
+{
+	if constexpr( PathIsWide )
+	{
+		return std::filesystem::path( s );
+	}
+	else
+	{
+		return std::filesystem::path( WideToUTF8( s ) );
+	}
+}
+
+// Returns the path as a wide string with '/' separators.
+std::wstring FromPath( const std::filesystem::path& p )
+{
+	if constexpr( PathIsWide )
+	{
+		return p.generic_wstring();
+	}
+	else
+	{
+		return UTF8ToWide( p.generic_string() );
+	}
+}
+}
+
+// Returns true iff name is the path of an existing file or directory.
+bool CcpIsPathExistingFile( const std::wstring& name )
+{
+	std::error_code ec;
+	return std::filesystem::exists( ToPath( name ), ec );
+}
+
+// Returns true iff name is the path of an existing file or directory.
+// absName receives the absolute, normalized path with '/' separators,
+// whether or not the path exists. It is left untouched if name is empty.
+bool CcpIsPathExistingFile( const std::wstring& name, std::wstring& absName )
+{
+	// std::filesystem::absolute( "" ) is implementation-defined: libc++ returns
+	// the current directory, MSVC reports an error. Reject it explicitly.
+	if( name.empty() )
+	{
+		return false;
+	}
+
+	std::error_code ec;
+	const auto path = std::filesystem::absolute( ToPath( name ), ec ).lexically_normal();
+	if( ec )
+	{
+		return false;
+	}
+
+	// Check the normalized path so that '..' is resolved lexically on every
+	// platform, as GetFullPathNameW does on Windows.
+	absName = FromPath( path );
+	return std::filesystem::exists( path, ec );
+}
+
+// Adds the names of the entries in directory to results, excluding '.' and '..'.
+// Adds nothing if directory does not exist or cannot be read.
+void CcpGetDirectoryContents( const std::wstring& directory, std::set<std::wstring>& results )
+{
+	std::error_code ec;
+	for( std::filesystem::directory_iterator it( ToPath( directory ), ec ), end; !ec && it != end; it.increment( ec ) )
+	{
+		results.insert( FromPath( it->path().filename() ) );
+	}
+}
 
 #ifdef _WIN32
 std::wstring CcpGetAbsolutePath( const std::wstring& name )
@@ -234,38 +412,6 @@ std::wstring CcpGetAbsolutePath( const std::wstring& name )
 		std::replace( absName.begin(), absName.end(), L'\\', L'/' );
 	}
 	return absName;
-}
-
-// Returns true iff name is the path of an existing file.
-bool CcpIsPathExistingFile(const std::wstring& name)
-{
-	DWORD attr = GetFileAttributesW(name.c_str());
-	if (attr != INVALID_FILE_ATTRIBUTES)
-	{
-		return true;
-	}
-
-	return false;
-}
-
-// Returns true iff name is the path of an existing file.
-// adjustedName is the absolute path to the file
-bool CcpIsPathExistingFile( const std::wstring& name, std::wstring& absName )
-{
-	wchar_t buffer[CCP_MAX_PATH];
-	DWORD len = GetFullPathNameW( name.c_str(), CCP_MAX_PATH, buffer, NULL );
-	if( len > 0 )
-	{
-		absName = buffer;
-		std::replace( absName.begin(), absName.end(), L'\\', L'/' );
-		DWORD attr = GetFileAttributesW( buffer );
-		if( attr != INVALID_FILE_ATTRIBUTES )
-		{
-			return true;
-		}
-	}
-
-	return false;
 }
 
 bool CcpIsPathDirectory( const wchar_t* name )
@@ -284,34 +430,6 @@ bool CcpIsPathDirectory( const wchar_t* name )
 bool CcpIsPathRelative( const wchar_t* name )
 {
     return PathIsRelativeW( name ) != 0;
-}
-
-void CcpGetDirectoryContents( const std::wstring& candidate, std::set<std::wstring>& tmpResults )
-{
-	std::wstring folderWithWildcard = candidate;
-	folderWithWildcard += L"\\*";
-	WIN32_FIND_DATAW findFileData;
-	HANDLE h = FindFirstFileW( folderWithWildcard.c_str(), &findFileData );
-	if( h != INVALID_HANDLE_VALUE )
-	{
-		BOOL isMore = TRUE;
-		do
-		{
-			bool isSpecial = (wcscmp( findFileData.cFileName, L"." ) == 0);
-			isSpecial = isSpecial || (wcscmp( findFileData.cFileName, L".." ) == 0);
-			if( !isSpecial )
-			{
-				std::wstring name = findFileData.cFileName;
-				for( std::wstring::iterator it = name.begin(); it != name.end(); ++it )
-				{
-					*it = tolower( *it );
-				}
-				tmpResults.insert( name );
-			}
-			isMore = FindNextFileW( h, &findFileData );
-		}
-		while( isMore );
-	}
 }
 
 std::wstring CcpGetCurrentWorkingDirectory()
@@ -341,17 +459,6 @@ void CcpRemoveFile( const std::wstring& filename )
 		CCP_LOGERR("Couldn't delete file %S - %d", filename.c_str(), GetLastError());
 	}
 }
-
-std::wstring CcpExecutablePath()
-{
-    std::vector<wchar_t> tmp(CCP_MAX_PATH);
-    while( GetModuleFileNameW(NULL, &tmp[0], (DWORD)tmp.size()) == tmp.size() )
-    {
-        tmp.resize(tmp.size()*2);
-    }
-    return &tmp[0];
-}
-
 #else
 
 namespace
@@ -475,179 +582,6 @@ std::wstring CcpGetAbsolutePath( const std::wstring& name )
     return absName;
 }
 
-void BreakPathIntoComponents( const std::string& path, std::vector<std::string>& components )
-{
-	size_t endPos = 0;
-	size_t startPos = path.find_first_of( '/', endPos );
-	if( startPos == std::string::npos )
-	{
-		components.push_back( path );
-		return;
-	}
-	while( startPos != std::string::npos )
-	{
-		++startPos;
-		endPos = path.find_first_of( '/', startPos );
-		size_t len;
-		if( endPos == std::string::npos )
-		{
-			len = endPos;
-		}
-		else
-		{
-			len = endPos - startPos;
-		}
-		std::string comp = path.substr( startPos, len );
-
-		components.push_back( comp );
-		startPos = endPos;
-	} 
-}
-
-// Removes any '.' entries, and collapses '..' entries with the entry preceding it.
-// For example, '/root/a/b/../.././c' becomes '/root/c'.
-void CollapseRelativePaths( std::vector<std::string>& components )
-{
-	for( auto it = components.begin(); it != components.end(); )
-	{
-		if( *it == "." ) 
-		{
-			it = components.erase( it );
-		}
-		else
-		{
-			auto next = it + 1;
-			if( next != components.end() )
-			{
-				if( *next == ".." )
-				{
-					components.erase( next );
-					components.erase( it );
-					it = components.begin();
-				}
-				else
-				{
-					++it;
-				}
-			}
-			else
-			{
-				++it;
-			}
-		}
-	}
-}
-
-void GetPossibleCasings( const std::string& path, const std::string& nextComponent, std::vector<std::string>& possibleCasings )
-{
-	DIR* dpdf = opendir( path.c_str() );
-
-	if( dpdf )
-	{
-		struct dirent entry;
-		struct dirent* result;
-		int resultCode = readdir_r( dpdf, &entry, &result );
-		while( (resultCode == 0) && result )
-		{
-			if( strcasecmp( nextComponent.c_str(), result->d_name ) == 0 )
-			{
-				possibleCasings.push_back( result->d_name );
-			}
-			resultCode = readdir_r( dpdf, &entry, &result );
-		}
-
-		closedir( dpdf );
-	}
-}
-
-// Return value indicates whether search should continue or not.
-// If true, continue searching.
-// If false, searching is over. In this case, the result string contains the string if found, otherwise it is empty
-// meaning the search was exhausted without finding a match.
-bool FindCasingCorrectedPath( const std::string& path, const std::vector<std::string>& components, size_t compIx, std::string& result )
-{
-	std::vector<std::string> possibleCasings;
-	GetPossibleCasings( path, components[compIx], possibleCasings );
-
-	for( auto it = possibleCasings.begin(); it != possibleCasings.end(); ++it )
-	{
-		std::string candidate = path;
-		if( compIx > 0 )
-		{
-			candidate += '/';
-		}
-		candidate += *it;
-
-		if( compIx == components.size() - 1 )
-		{
-			// We're at a leaf node
-			struct stat statData;
-			int statResult = stat( candidate.c_str(), &statData );
-
-			if( statResult == 0 )
-			{
-				result = candidate;
-				return false;
-			}
-			else
-			{
-				return true;
-			}
-		}
-		else		
-		{
-			bool isMore = FindCasingCorrectedPath( candidate, components, compIx + 1, result );
-			if( !isMore )
-			{
-				return false;
-			}
-		}
-	}
-
-	// Returning true here to keep the search going - we want to force the search to all leaf nodes
-	return true;
-}
-
-bool CcpIsPathExistingFile( const std::wstring& name, std::wstring& adjustedName )
-{
-	std::string nameA = (const char*)CW2A( name.c_str() );
-
-	struct stat statData;
-	int statResult = stat( nameA.c_str(), &statData );
-
-	if( statResult != 0 )
-	{
-		// Path not found - try to correct casing
-		std::vector<std::string> components;
-		BreakPathIntoComponents( nameA, components );
-		CollapseRelativePaths( components );
-
-		std::string root = "/";
-		std::string adjustedNameA;
-		FindCasingCorrectedPath( root, components, 0, adjustedNameA );
-		if( !adjustedNameA.empty() )
-		{
-			adjustedName = CA2W( adjustedNameA.c_str() );
-			return true;
-		}
-		else
-		{
-			return false;
-		}
-	}
-	else
-	{
-        adjustedName = name;
-		return true;
-	}
-}
-
-bool CcpIsPathExistingFile( const std::wstring& name )
-{
-	std::wstring adjustedName;
-	return CcpIsPathExistingFile(name, adjustedName);
-}
-
 bool CcpIsPathDirectory( const wchar_t* name )
 {
 	std::string nameA = (const char*)CW2A( name );
@@ -667,36 +601,6 @@ bool CcpIsPathDirectory( const wchar_t* name )
 bool CcpIsPathRelative( const wchar_t* name )
 {
     return name && name[0] != L'/';
-}
-
-void CcpGetDirectoryContents( const std::wstring& candidate, std::set<std::wstring>& tmpResults )
-{
-	std::string folderName = (const char*)CW2A( candidate.c_str() );
-	DIR* dpdf = opendir( folderName.c_str() );
-
-	if( dpdf )
-	{
-		struct dirent entry;
-		struct dirent* result;
-		int resultCode = readdir_r( dpdf, &entry, &result );
-		while( (resultCode == 0) && result )
-		{
-			bool isSpecial = (strcmp( result->d_name, "." ) == 0);
-			isSpecial = isSpecial || (strcmp( result->d_name, ".." ) == 0);
-			if( !isSpecial )
-			{
-				std::wstring name = (const wchar_t*)CA2W( result->d_name );
-				for( std::wstring::iterator it = name.begin(); it != name.end(); ++it )
-				{
-					*it = tolower( *it );
-				}
-				tmpResults.insert( name );
-			}
-			resultCode = readdir_r( dpdf, &entry, &result );
-		}
-
-		closedir( dpdf );
-	}
 }
 
 std::wstring CcpGetCurrentWorkingDirectory()
@@ -723,25 +627,4 @@ void CcpRemoveFile( const std::wstring& filename )
 	std::string name = (const char*)CW2A( filename.c_str() );
 	remove( name.c_str() );
 }
-
-std::wstring CcpExecutablePath()
-{
-#ifdef __APPLE__
-    std::vector<char> tmp(CCP_MAX_PATH);
-    uint32_t size = uint32_t( tmp.size() );
-    if( _NSGetExecutablePath( &tmp[0], &size ) < 0 )
-    {
-        tmp.resize( size );
-        _NSGetExecutablePath( &tmp[0], &size );
-    }
-    
-    char actualpath [PATH_MAX];
-    char* path = realpath(&tmp[0], actualpath);
-    return std::wstring( CA2W( actualpath ) );
-#else
-    static_assert( false, "CcpExecutablePath is not implemented" );
-#endif
-}
-
-
 #endif
